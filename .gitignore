@@ -8,6 +8,7 @@ wheels/
 *2025T*.json
 *2026T*.json
 mpv-shot*.jpg
+*.ipynb
 
 
 # Virtual environments
