@@ -283,21 +283,6 @@ def camrun(vid,title,browsernr, ais_url=None):
           chrome.terminate()
      return browsernr
 
-def play_vimeo(vimeoUrls):
-     #get first line of vimeoUrls.txt as string
-     vimeo_url = open(vimeoUrls, "r").readline()
-     #append to windows_urls_archive.txt
-     with open("/home/heopd/projects/binnenv/windows_urls_archive.txt", "a") as f:
-          f.write(vimeo_url+"\n")
-     title = "window"
-     cam = subprocess.Popen(["mpv", "--screen=1", "--fs", "--geometry=544x306+0-0", "--no-audio", vimeo_url, "--title="+title])
-     time.sleep(600)
-     cam.terminate()
-
-
-force_new = False
-
-
 def launch_all_streams_in_grid(urls):
      """Launch mpv for each url in a simple grid to avoid overlap."""
      screen = QtWidgets.QApplication.primaryScreen()
@@ -334,44 +319,9 @@ def playback_loop(stop_event, gps_tracker: GpsLinkTracker):
           vid = random.choice(choices)
           ais = links[vid]
           gps_tracker.set(ais)
-          archive = "/home/heopd/projects/binnenv/windows_urls_archive.txt"
-          #archive to list of lines
-          with open(archive, "r") as f:
-               #strip each line of the \n character
-               archive_set = set([line.strip() for line in f.readlines()])
-
           if vid.startswith(("https://youtu.be", "https://www.youtube.com")):
                title = "train"
                browsernr = camrun(vid,title,browsernr)
-
-
-
-          elif vid.startswith("window"):
-               new = False
-               
-               if force_new == True:
-                    try_nr = 0
-                    while new == False:
-                         try_nr += 1
-                         subprocess.Popen(["node", "/home/heopd/projects/binnenv/script_pupeteer.js"])
-                         time.sleep(5) #give it time to write the urls to the file
-                         if "vimeoUrls.txt" in os.listdir("/home/heopd/binnenv/"):
-                              vimeo_url = open("./vimeoUrls.txt", "r").readline()
-                              if vimeo_url not in archive_set:
-                                   new = True
-                                   play_vimeo("./vimeoUrls.txt")
-                              else:
-                                   #get the index of the url in the archive_set
-                                   index = list(archive_set).index(vimeo_url)
-                                   print(f"sadly, this url {vimeo_url}, index {index} was already played, trying again")
-                         else:
-                              print("vimeoUrls.txt not found")
-               else:
-                    subprocess.Popen(["node", "/home/heopd/projects/binnenv/script_pupeteer.js"])
-                    vimeo_url = open("./vimeoUrls.txt", "r").readline()
-                    play_vimeo("./vimeoUrls.txt")
-
-                    
           else:
                shipname = vid.split("/")[4].strip("cam-").strip(".php").replace("-","")
                try:

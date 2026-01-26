@@ -19,5 +19,5 @@ uvx --from . binnenv
 ```
 
 Notes:
-- You need `mpv`, `chromium`, and `node` available on your PATH for the media playback and GPS windows.
+- You need `mpv` and `chromium` available on your PATH for the media playback and GPS windows.
 - The app saves link selections to `link_selection.json`.
