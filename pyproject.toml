@@ -1,0 +1,21 @@
+[project]
+name = "binnenv"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "bs4>=0.0.2",
+    "pyqt5>=5.15.11",
+    "requests>=2.32.5",
+]
+
+[project.scripts]
+binnenv = "loopbinnenv:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["loopbinnenv"]

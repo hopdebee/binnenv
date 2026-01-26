@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:webcam-binnenvaart.nl)",
+      "WebSearch",
+      "WebFetch(domain:www.gps-webcam-binnenvaart.nl)",
+      "WebFetch(domain:gps-webcam-binnenvaart.nl)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}
