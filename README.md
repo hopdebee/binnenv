@@ -1,8 +1,7 @@
 # binnenv
 
-A small PyQt5 system-tray app that rotates through Binnenvaart webcam streams and their GPS/ship tracker pages.
-It uses `mpv` to play the webcam streams and opens the GPS page in a Chromium app window. You can toggle
-which links are eligible from the tray menu.
+A small PyQt5 system-tray app that rotates through Binnenvaart webcam streams in `mpv`. In the tray
+dropdown, choose which webcams to play, click **Next webcam** to switch early, or open the current GPS link.
 
 ## Run with uvx
 
@@ -19,5 +18,5 @@ uvx --from . binnenv
 ```
 
 Notes:
-- You need `mpv` and `chromium` available on your PATH for the media playback and GPS windows.
+- You need `mpv` on your PATH for webcam playback.
 - The app saves link selections to `link_selection.json`.

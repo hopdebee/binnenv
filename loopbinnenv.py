@@ -1,14 +1,14 @@
 import os
+import socket
 import subprocess
-import time
 import random
 import threading
+import time
 import json
 import html
 from datetime import datetime
 from pathlib import Path
 import math
-import tempfile
 
 import requests
 from bs4 import BeautifulSoup
@@ -40,7 +40,6 @@ links = {
 
 
 on = True
-browsernr = 0
 selection_lock = threading.Lock()
 
 
@@ -88,8 +87,9 @@ def current_choices():
     return active
 
 
-class GpsLinkTracker(QtCore.QObject):
+class StreamStatus(QtCore.QObject):
     changed = QtCore.pyqtSignal(str)
+    next_webcam_finished = QtCore.pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
@@ -107,13 +107,13 @@ class GpsLinkTracker(QtCore.QObject):
 
 
 class LinkSelector(QtWidgets.QWidget):
-    def __init__(self, gps_tracker: GpsLinkTracker):
+    def __init__(self, stream_status: StreamStatus, next_stream_event: threading.Event):
         super().__init__()
-        self.gps_tracker = gps_tracker
+        self.next_stream_event = next_stream_event
         self.setWindowFlags(QtCore.Qt.Popup | QtCore.Qt.FramelessWindowHint)
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground, False)
-        self.setMinimumWidth(400)
-        layout = QtWidgets.QVBoxLayout()
+        content = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(content)
 
         info = QtWidgets.QLabel("Toggle which links are eligible. Applies on the next loop start.")
         info.setWordWrap(True)
@@ -121,8 +121,8 @@ class LinkSelector(QtWidgets.QWidget):
 
         self.checkboxes = {}
         for url in links:
-            label = f"{ship_label_from_url(url)} — {url}"
-            cb = QtWidgets.QCheckBox(label)
+            cb = QtWidgets.QCheckBox(ship_label_from_url(url))
+            cb.setToolTip(url)
             cb.setChecked(url in enabled_links)
             cb.stateChanged.connect(lambda state, u=url: self._toggle(u, state))
             self.checkboxes[url] = cb
@@ -143,14 +143,55 @@ class LinkSelector(QtWidgets.QWidget):
         layout.addWidget(self.current_link_label)
 
         self.status_label = QtWidgets.QLabel("")
+        self.status_label.setWordWrap(True)
+        self.status_label.setMinimumHeight(self.status_label.fontMetrics().height())
         layout.addWidget(self.status_label)
-        play_all_btn = QtWidgets.QPushButton("Play all webcams (grid)")
+        playback_buttons = QtWidgets.QHBoxLayout()
+        self.next_webcam_btn = QtWidgets.QPushButton("Next webcam")
+        self.next_webcam_btn.clicked.connect(self._next_webcam)
+        self.spinner_frame = 0
+        self.spinner_timer = QtCore.QTimer(self)
+        self.spinner_timer.setInterval(125)
+        self.spinner_timer.timeout.connect(self._spin)
+        play_all_btn = QtWidgets.QPushButton("Play all (grid)")
         play_all_btn.clicked.connect(self._play_all_enabled)
-        layout.addWidget(play_all_btn)
+        playback_buttons.addWidget(self.next_webcam_btn)
+        playback_buttons.addWidget(play_all_btn)
+        layout.addLayout(playback_buttons)
         layout.addStretch()
-        self.setLayout(layout)
-        self.gps_tracker.changed.connect(self._update_current_link)
-        self._update_current_link(self.gps_tracker.get())
+
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidget(content)
+        popup_layout = QtWidgets.QVBoxLayout(self)
+        popup_layout.setContentsMargins(0, 0, 0, 0)
+        popup_layout.addWidget(self.scroll)
+        stream_status.changed.connect(self._update_current_link)
+        stream_status.next_webcam_finished.connect(self._finish_next_webcam)
+        self._update_current_link(stream_status.get())
+
+    def _next_webcam(self):
+        if not current_choices():
+            self.status_label.setText("Enable at least one webcam to play.")
+            return
+        self.status_label.clear()
+        self.next_webcam_btn.setEnabled(False)
+        self.spinner_frame = 0
+        self._spin()
+        self.spinner_timer.start()
+        self.next_stream_event.set()
+
+    def _spin(self):
+        frames = ("◐", "◓", "◑", "◒")
+        self.next_webcam_btn.setText(f"{frames[self.spinner_frame]} Loading…")
+        self.spinner_frame = (self.spinner_frame + 1) % len(frames)
+
+    def _finish_next_webcam(self, error):
+        self.spinner_timer.stop()
+        self.next_webcam_btn.setText("Next webcam")
+        self.next_webcam_btn.setEnabled(True)
+        self.status_label.setText(error)
 
     def _toggle(self, url, state):
         set_link_enabled(url, state == QtCore.Qt.Checked)
@@ -170,16 +211,23 @@ class LinkSelector(QtWidgets.QWidget):
             cb.blockSignals(False)
         self.status_label.setText(f"{len(current_choices())} link(s) enabled.")
 
-    def focusOutEvent(self, event):
-        super().focusOutEvent(event)
-        self.hide()
+    def show_near(self, anchor: QtCore.QRect):
+        screen = QtGui.QGuiApplication.screenAt(anchor.center()) or self.screen()
+        bounds = screen.availableGeometry()
+        size = self.scroll.widget().sizeHint()
+        if size.height() > bounds.height():
+            size.setWidth(size.width() + self.scroll.verticalScrollBar().sizeHint().width())
+        self.resize(size.boundedTo(bounds.size()))
 
-    def show_above(self, pos: QtCore.QPoint):
-        self.adjustSize()
-        width = self.frameGeometry().width()
-        height = self.frameGeometry().height()
-        x = max(0, pos.x() - width // 2)
-        y = max(0, pos.y() - height - 10)
+        x = anchor.center().x() - self.width() // 2
+        space_above = anchor.top() - bounds.top()
+        space_below = bounds.bottom() - anchor.bottom()
+        if space_above >= self.height() or space_above >= space_below:
+            y = anchor.top() - self.height()
+        else:
+            y = anchor.bottom() + 1
+        x = max(bounds.left(), min(x, bounds.right() - self.width() + 1))
+        y = max(bounds.top(), min(y, bounds.bottom() - self.height() + 1))
         self.move(x, y)
         self.show()
         self.raise_()
@@ -188,7 +236,7 @@ class LinkSelector(QtWidgets.QWidget):
     def _update_current_link(self, url: str):
         if url:
             safe_url = html.escape(url)
-            self.current_link_label.setText(f'Current GPS map: <a href="{safe_url}">{safe_url}</a>')
+            self.current_link_label.setText(f'Current GPS map: <a href="{safe_url}">Open map</a>')
         else:
             self.current_link_label.setText("Current GPS map: —")
 
@@ -206,7 +254,7 @@ def getTitle(vid,shipname):
     if shipname in names_with_a:
          shipname = "a"+shipname
     infoStringUrl="https://webcam-binnenvaart.nl/bestemming/"+shipname+".php"
-    page = requests.get(infoStringUrl)
+    page = requests.get(infoStringUrl, timeout=6)
     soup = BeautifulSoup(page.content, "html.parser")
 #     import ipdb; ipdb.set_trace()
 
@@ -232,56 +280,71 @@ def saveGpsTrack(ais, shipname):
         os.mkdir("/home/heopd/projects/binnenv/"+shipname)
         print("made shipdir")
      json_URL = ais+"/index.php?a=points"
-     json_data = requests.get(json_URL).json()
+     json_data = requests.get(json_URL, timeout=6).json()
      with open('/home/heopd/projects/binnenv/'+shipname+"/"+now+".json", 'w') as json_file:
          json.dump(json_data, json_file)
      print(json_data)
      # subprocess.Popen(["curl", "-o", savepath, json_URL])
 
-def launch_chromium(appcommand, browsernr):
-    profile_dir = tempfile.mkdtemp(prefix=f"browser-{browsernr}-")
+def monitor_playback(connection, next_stream_event, rotation_end, on_loaded):
+    connection.settimeout(0.2)
+    startup_end = time.monotonic() + 40
+    pending = b""
+    error = "Could not load webcam."
 
-    chrome = subprocess.Popen([
-        "chromium",
-        appcommand,
-        "--window-position=0,774",
-        "--window-size=544,306",
-        f"--user-data-dir={profile_dir}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--password-store=basic",
-    ])
+    while not next_stream_event.is_set() and time.monotonic() < rotation_end:
+        if on_loaded is not None and time.monotonic() >= startup_end:
+            error = "Webcam took too long to load."
+            break
+        try:
+            data = connection.recv(4096)
+        except TimeoutError:
+            continue
+        except ConnectionError:
+            break
+        if not data:
+            break
+        if on_loaded is not None:
+            *messages, pending = (pending + data).split(b"\n")
+            for message in messages:
+                event = json.loads(message)
+                if event.get("event") == "playback-restart":
+                    on_loaded("")
+                    on_loaded = None
+                    break
 
-    return chrome, profile_dir
+    if on_loaded is not None and not next_stream_event.is_set():
+        on_loaded(error)
 
-# usage
-  
 
-def camrun(vid,title,browsernr, ais_url=None):
+def camrun(vid, title, next_stream_event: threading.Event, on_loaded):
+    rotation_end = time.monotonic() + 600
+    connection, player = socket.socketpair()
+    with connection, player:
+        fd = player.fileno()
+        command = [
+            "mpv", "--geometry=544x306+0-0", "--screen=1",
+            f"--input-ipc-client=fd://{fd}", "--title=" + title, vid,
+        ]
+        try:
+            cam = subprocess.Popen(command, pass_fds=(fd,))
+        except OSError as error:
+            print(f"Could not start mpv: {error}", flush=True)
+            if on_loaded is not None:
+                on_loaded("Could not start mpv.")
+        else:
+            player.close()
+            try:
+                monitor_playback(connection, next_stream_event, rotation_end, on_loaded)
+            finally:
+                cam.terminate()
+                try:
+                    cam.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    cam.kill()
+                    cam.wait()
+    next_stream_event.wait(max(0, rotation_end - time.monotonic()))
 
-     cam = subprocess.Popen(["mpv", "--geometry=544x306+0-0", "--screen=1", vid, "--title="+title])
-     # command = [
-     #      "vlc",
-     #      "--no-qt-fs-controller",
-     #      "--qt-minimal-view",
-     #      "--video-x=0",
-     #      "--video-y=0",
-     #      # "--screen=1",
-     #      "http://localhost:9090/detection?video_url="+vid,  # Replace this with your actual video file path
-     #      # "--title="+title
-     #      ]
-
-     # cam = subprocess.Popen(command)
-     chrome = None
-     if ais_url:
-          appcommand = "--app="+ais_url
-          browsernr += 1
-          chrome, profile_dir = launch_chromium(appcommand, browsernr)   
-     time.sleep(600)
-     cam.terminate()
-     if chrome:
-          chrome.terminate()
-     return browsernr
 
 def launch_all_streams_in_grid(urls):
      """Launch mpv for each url in a simple grid to avoid overlap."""
@@ -307,39 +370,53 @@ def launch_all_streams_in_grid(urls):
      return processes
 
 
-def playback_loop(stop_event, gps_tracker: GpsLinkTracker):
-     global browsernr
+def playback_loop(stop_event, next_stream_event: threading.Event, stream_status: StreamStatus):
+     previous_url = None
      while not stop_event.is_set():
+          skip_requested = next_stream_event.is_set()
+          if skip_requested:
+               next_stream_event.clear()
+          if stop_event.is_set():
+               return
+
           choices = current_choices()
           if not choices:
+               if skip_requested:
+                    stream_status.next_webcam_finished.emit("Enable at least one webcam to play.")
                print("No links enabled; waiting 10 seconds before retrying.")
-               time.sleep(10)
+               next_stream_event.wait(10)
                continue
 
+          if skip_requested and len(choices) > 1 and previous_url in choices:
+               choices.remove(previous_url)
           vid = random.choice(choices)
           ais = links[vid]
-          gps_tracker.set(ais)
+          stream_status.set(ais)
           if vid.startswith(("https://youtu.be", "https://www.youtube.com")):
                title = "train"
-               browsernr = camrun(vid,title,browsernr)
           else:
                shipname = vid.split("/")[4].strip("cam-").strip(".php").replace("-","")
                try:
                     saveGpsTrack(ais, shipname)
                except:
                     pass
-               title = getTitle(vid,shipname)
-               browsernr = camrun(vid,title,browsernr, ais)
+               try:
+                    title = getTitle(vid, shipname)
+               except requests.RequestException:
+                    title = ship_label_from_url(vid)
+          on_loaded = stream_status.next_webcam_finished.emit if skip_requested else None
+          camrun(vid, title, next_stream_event, on_loaded)
+          previous_url = vid
 
 
 def main():
      app = QtWidgets.QApplication([])
      app.setQuitOnLastWindowClosed(False)
-     gps_tracker = GpsLinkTracker()
-     selector = LinkSelector(gps_tracker)
-
+     stream_status = StreamStatus()
      stop_event = threading.Event()
-     worker = threading.Thread(target=playback_loop, args=(stop_event, gps_tracker), daemon=True)
+     next_stream_event = threading.Event()
+     selector = LinkSelector(stream_status, next_stream_event)
+     worker = threading.Thread(target=playback_loop, args=(stop_event, next_stream_event, stream_status), daemon=True)
      worker.start()
 
      # tray icon setup
@@ -359,7 +436,10 @@ def main():
           if selector.isVisible():
                selector.hide()
           else:
-               selector.show_above(QtGui.QCursor.pos())
+               anchor = tray.geometry()
+               if not anchor.isValid():
+                    anchor = QtCore.QRect(QtGui.QCursor.pos(), QtCore.QSize(1, 1))
+               selector.show_near(anchor)
 
      open_action.triggered.connect(show_selector)
 
@@ -375,6 +455,7 @@ def main():
 
      def _stop():
           stop_event.set()
+          next_stream_event.set()
           tray.hide()
      app.aboutToQuit.connect(_stop)
      quit_action.triggered.connect(app.quit)
