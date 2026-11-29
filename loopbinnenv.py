@@ -110,6 +110,7 @@ class LinkSelector(QtWidgets.QWidget):
     def __init__(self, stream_status: StreamStatus, next_stream_event: threading.Event):
         super().__init__()
         self.next_stream_event = next_stream_event
+        self.setWindowTitle("Select links")
         self.setWindowFlags(QtCore.Qt.Popup | QtCore.Qt.FramelessWindowHint)
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground, False)
         content = QtWidgets.QWidget()
@@ -158,6 +159,9 @@ class LinkSelector(QtWidgets.QWidget):
         playback_buttons.addWidget(self.next_webcam_btn)
         playback_buttons.addWidget(play_all_btn)
         layout.addLayout(playback_buttons)
+        quit_btn = QtWidgets.QPushButton("Quit")
+        quit_btn.clicked.connect(QtWidgets.QApplication.instance().quit)
+        layout.addWidget(quit_btn, alignment=QtCore.Qt.AlignRight)
         layout.addStretch()
 
         self.scroll = QtWidgets.QScrollArea()
@@ -290,12 +294,11 @@ def monitor_playback(connection, next_stream_event, rotation_end, on_loaded):
     connection.settimeout(0.2)
     startup_end = time.monotonic() + 40
     pending = b""
-    error = "Could not load webcam."
+    started = False
 
     while not next_stream_event.is_set() and time.monotonic() < rotation_end:
-        if on_loaded is not None and time.monotonic() >= startup_end:
-            error = "Webcam took too long to load."
-            break
+        if not started and time.monotonic() >= startup_end:
+            return "Webcam took too long to load."
         try:
             data = connection.recv(4096)
         except TimeoutError:
@@ -304,17 +307,19 @@ def monitor_playback(connection, next_stream_event, rotation_end, on_loaded):
             break
         if not data:
             break
-        if on_loaded is not None:
+        if not started:
             *messages, pending = (pending + data).split(b"\n")
             for message in messages:
                 event = json.loads(message)
                 if event.get("event") == "playback-restart":
-                    on_loaded("")
-                    on_loaded = None
+                    started = True
+                    on_loaded()
                     break
+                if event.get("event") == "end-file" and event.get("reason") == "error":
+                    return "Could not load webcam."
 
-    if on_loaded is not None and not next_stream_event.is_set():
-        on_loaded(error)
+    if not started and not next_stream_event.is_set():
+        return "Could not load webcam."
 
 
 def camrun(vid, title, next_stream_event: threading.Event, on_loaded):
@@ -329,20 +334,19 @@ def camrun(vid, title, next_stream_event: threading.Event, on_loaded):
         try:
             cam = subprocess.Popen(command, pass_fds=(fd,))
         except OSError as error:
-            print(f"Could not start mpv: {error}", flush=True)
-            if on_loaded is not None:
-                on_loaded("Could not start mpv.")
-        else:
-            player.close()
+            return f"Could not start mpv: {error}"
+        player.close()
+        try:
+            error = monitor_playback(connection, next_stream_event, rotation_end, on_loaded)
+        finally:
+            cam.terminate()
             try:
-                monitor_playback(connection, next_stream_event, rotation_end, on_loaded)
-            finally:
-                cam.terminate()
-                try:
-                    cam.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    cam.kill()
-                    cam.wait()
+                cam.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                cam.kill()
+                cam.wait()
+    if error:
+        return error
     next_stream_event.wait(max(0, rotation_end - time.monotonic()))
 
 
@@ -372,10 +376,13 @@ def launch_all_streams_in_grid(urls):
 
 def playback_loop(stop_event, next_stream_event: threading.Event, stream_status: StreamStatus):
      previous_url = None
+     skip_requested = False
+     failed = set()
      while not stop_event.is_set():
-          skip_requested = next_stream_event.is_set()
-          if skip_requested:
+          if next_stream_event.is_set():
                next_stream_event.clear()
+               skip_requested = True
+               failed.clear()
           if stop_event.is_set():
                return
 
@@ -383,15 +390,33 @@ def playback_loop(stop_event, next_stream_event: threading.Event, stream_status:
           if not choices:
                if skip_requested:
                     stream_status.next_webcam_finished.emit("Enable at least one webcam to play.")
+               skip_requested = False
+               failed.clear()
                print("No links enabled; waiting 10 seconds before retrying.")
                next_stream_event.wait(10)
+               continue
+
+          choices = [url for url in choices if url not in failed]
+          if not choices:
+               message = "No enabled webcam could load. Retrying in 30 seconds."
+               stream_status.set(None)
+               if skip_requested:
+                    stream_status.next_webcam_finished.emit(message)
+               print(message, flush=True)
+               skip_requested = False
+               failed.clear()
+               next_stream_event.wait(30)
                continue
 
           if skip_requested and len(choices) > 1 and previous_url in choices:
                choices.remove(previous_url)
           vid = random.choice(choices)
           ais = links[vid]
-          stream_status.set(ais)
+          def on_loaded():
+               stream_status.set(ais)
+               if skip_requested:
+                    stream_status.next_webcam_finished.emit("")
+
           if vid.startswith(("https://youtu.be", "https://www.youtube.com")):
                title = "train"
           else:
@@ -404,9 +429,33 @@ def playback_loop(stop_event, next_stream_event: threading.Event, stream_status:
                     title = getTitle(vid, shipname)
                except requests.RequestException:
                     title = ship_label_from_url(vid)
-          on_loaded = stream_status.next_webcam_finished.emit if skip_requested else None
-          camrun(vid, title, next_stream_event, on_loaded)
-          previous_url = vid
+          error = camrun(vid, title, next_stream_event, on_loaded)
+          if error:
+               failed.add(vid)
+               print(f"Skipping {ship_label_from_url(vid)}. {error}", flush=True)
+          else:
+               previous_url = vid
+               skip_requested = False
+               failed.clear()
+
+
+def create_tray_icon(icon, app):
+    desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+    if app.platformName() != "xcb" or "MATE" not in desktops:
+        return QtWidgets.QSystemTrayIcon(icon, app)
+
+    # MATE's indicator applet opens a menu on left-click. Use its X11 tray
+    # so the icon receives the click directly.
+    bus_variable = "DBUS_SESSION_BUS_ADDRESS"
+    bus_address = os.environ.get(bus_variable)
+    os.environ[bus_variable] = "disabled:"
+    try:
+        return QtWidgets.QSystemTrayIcon(icon, app)
+    finally:
+        if bus_address is None:
+            os.environ.pop(bus_variable)
+        else:
+            os.environ[bus_variable] = bus_address
 
 
 def main():
@@ -417,22 +466,18 @@ def main():
      next_stream_event = threading.Event()
      selector = LinkSelector(stream_status, next_stream_event)
      worker = threading.Thread(target=playback_loop, args=(stop_event, next_stream_event, stream_status), daemon=True)
-     worker.start()
 
      # tray icon setup
      icon_path = "/home/heopd/projects/binnenv/row-boat-emoji-icon.png"
      tray_icon = QtGui.QIcon(icon_path)
      if tray_icon.isNull():
           tray_icon = app.style().standardIcon(QtWidgets.QStyle.SP_ComputerIcon)
-     tray = QtWidgets.QSystemTrayIcon(tray_icon, app)
+     tray = create_tray_icon(tray_icon, app)
      tray.setToolTip("Binnenvaart link selector")
 
-     menu = QtWidgets.QMenu()
-     open_action = menu.addAction("Select links")
-     quit_action = menu.addAction("Quit")
-     tray.setContextMenu(menu)
-
-     def show_selector():
+     def on_tray_activated(reason):
+          if reason != QtWidgets.QSystemTrayIcon.Trigger:
+               return
           if selector.isVisible():
                selector.hide()
           else:
@@ -441,16 +486,6 @@ def main():
                     anchor = QtCore.QRect(QtGui.QCursor.pos(), QtCore.QSize(1, 1))
                selector.show_near(anchor)
 
-     open_action.triggered.connect(show_selector)
-
-     def on_tray_activated(reason):
-          if reason in (
-               QtWidgets.QSystemTrayIcon.Trigger,
-               QtWidgets.QSystemTrayIcon.DoubleClick,
-               QtWidgets.QSystemTrayIcon.MiddleClick,
-          ):
-               show_selector()
-
      tray.activated.connect(on_tray_activated)
 
      def _stop():
@@ -458,9 +493,9 @@ def main():
           next_stream_event.set()
           tray.hide()
      app.aboutToQuit.connect(_stop)
-     quit_action.triggered.connect(app.quit)
 
      tray.show()
+     worker.start()
      app.exec_()
 
 

@@ -1,7 +1,7 @@
 # binnenv
 
-A small PyQt5 system-tray app that rotates through Binnenvaart webcam streams in `mpv`. In the tray
-dropdown, choose which webcams to play, click **Next webcam** to switch early, or open the current GPS link.
+A small PyQt5 system-tray app that rotates through Binnenvaart webcam streams in `mpv`. Left-click the
+tray icon to choose webcams, switch streams, open the current GPS link, or quit Binnenv.
 
 ## Run with uvx
 
